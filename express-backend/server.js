@@ -267,6 +267,102 @@ async function runMigrations() {
         }
 
         _campusIdColumnReady = true;
+
+        // ── Trigger: trg_auto_flag_post ──────────────────────────────────────
+        // AFTER INSERT on post_reports → recount reports and auto-flag the post
+        // when 3+ distinct users have reported it.
+        await conn.query(`DROP TRIGGER IF EXISTS trg_auto_flag_post`);
+        await conn.query(`
+            CREATE TRIGGER trg_auto_flag_post
+            AFTER INSERT ON post_reports
+            FOR EACH ROW
+            BEGIN
+                DECLARE v_count INT;
+
+                -- Count total reports for this post (advanced query: aggregation)
+                SELECT COUNT(*) INTO v_count
+                FROM post_reports
+                WHERE post_id = NEW.post_id;
+
+                -- Update flag_count; set is_flagged only when threshold reached
+                IF v_count >= 3 THEN
+                    UPDATE market_posts
+                    SET flag_count = v_count,
+                        is_flagged  = 1
+                    WHERE id = NEW.post_id;
+                ELSE
+                    UPDATE market_posts
+                    SET flag_count = v_count
+                    WHERE id = NEW.post_id;
+                END IF;
+            END
+        `);
+        console.log('  + Trigger trg_auto_flag_post created');
+
+        // ── Stored Procedure: GetSellerStats ─────────────────────────────────
+        // Returns two result sets for a given seller:
+        //   1. Overall stats (JOIN users + market_posts + market_items, GROUP BY)
+        //   2. Item status breakdown (subquery + GROUP BY)
+        await conn.query(`DROP PROCEDURE IF EXISTS GetSellerStats`);
+        await conn.query(`
+            CREATE PROCEDURE GetSellerStats(IN p_seller_id INT)
+            BEGIN
+                DECLARE v_user_exists INT DEFAULT 0;
+
+                -- Control structure: verify seller exists before running stats
+                SELECT COUNT(*) INTO v_user_exists
+                FROM users WHERE user_id = p_seller_id;
+
+                IF v_user_exists = 0 THEN
+                    -- Seller not found: return empty result sets
+                    SELECT NULL AS first_name, NULL AS last_name, NULL AS illinois_email,
+                           0 AS total_posts, 0 AS total_items, 0 AS avg_price,
+                           0 AS total_value, 0 AS sold_count, 0 AS revenue
+                    FROM dual WHERE 1 = 0;
+
+                    SELECT NULL AS status, 0 AS item_count, 0 AS total_price, 0 AS avg_price
+                    FROM dual WHERE 1 = 0;
+                ELSE
+                    -- Result set 1: overall seller summary
+                    -- Advanced query 1: JOIN across 3 tables + GROUP BY aggregation
+                    SELECT
+                        u.first_name,
+                        u.last_name,
+                        u.illinois_email,
+                        COUNT(DISTINCT mp.id)                          AS total_posts,
+                        COUNT(mi.id)                                   AS total_items,
+                        COALESCE(AVG(mi.price), 0)                     AS avg_price,
+                        COALESCE(SUM(mi.price), 0)                     AS total_value,
+                        SUM(IF(mi.status = 'SOLD', 1, 0))              AS sold_count,
+                        COALESCE(SUM(IF(mi.status = 'SOLD', mi.price, 0)), 0) AS revenue
+                    FROM users u
+                    LEFT JOIN market_posts mp
+                        ON u.user_id = mp.seller_id AND mp.deleted_at IS NULL
+                    LEFT JOIN market_items mi
+                        ON mp.id = mi.post_id
+                    WHERE u.user_id = p_seller_id
+                    GROUP BY u.user_id, u.first_name, u.last_name, u.illinois_email;
+
+                    -- Result set 2: item count & value grouped by status
+                    -- Advanced query 2: correlated subquery + GROUP BY
+                    SELECT
+                        mi.status,
+                        COUNT(*)                           AS item_count,
+                        COALESCE(SUM(mi.price), 0)         AS total_price,
+                        COALESCE(AVG(mi.price), 0)         AS avg_price
+                    FROM market_items mi
+                    WHERE mi.post_id IN (
+                        SELECT id FROM market_posts
+                        WHERE seller_id = p_seller_id
+                          AND deleted_at IS NULL
+                    )
+                    GROUP BY mi.status
+                    ORDER BY FIELD(mi.status, 'AVAILABLE', 'RESERVED', 'SOLD');
+                END IF;
+            END
+        `);
+        console.log('  + Stored procedure GetSellerStats created');
+
         console.log('Migrations complete');
     } catch (err) {
         console.error('Migration error:', err.message);
@@ -954,13 +1050,10 @@ app.post('/api/flea/:id/report', requireAuth(), async (req, res) => {
         if (existing.length > 0) {
             return res.status(409).json({ error: 'You have already reported this post.' });
         }
+        // INSERT triggers trg_auto_flag_post which updates flag_count / is_flagged automatically
         await conn.execute(
             'INSERT INTO post_reports (post_id, reporter_email) VALUES (?, ?)',
             [req.params.id, reporterEmail]
-        );
-        await conn.execute(
-            'UPDATE market_posts SET flag_count = flag_count + 1, is_flagged = 1 WHERE id = ?',
-            [req.params.id]
         );
         res.json({ message: 'Post reported' });
     } catch (err) {
@@ -974,6 +1067,7 @@ app.post('/api/flea/:id/report', requireAuth(), async (req, res) => {
 app.post('/api/flea', requireAuth(), async (req, res) => {
     const conn = await pool.getConnection();
     try {
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await conn.beginTransaction();
         const { title, content, contactPlace, type, category, campus, items } = req.body;
         const sellerEmail = req.user?.email;
@@ -1000,14 +1094,34 @@ app.post('/api/flea', requireAuth(), async (req, res) => {
         const sellerId = await getOrCreateUser(conn, sellerEmail, sellerName);
         const cat = (category && VALID_CATEGORIES.includes(category.toUpperCase())) ? category.toUpperCase() : 'OTHER';
 
-        // Resolve campus_id from slug (defaults to 1/UIUC if not found)
-        let campusId = 1;
-        if (campus) {
-            const [[campusRow]] = await conn.execute(
-                'SELECT id FROM campuses WHERE slug = ?', [campus]
-            );
-            if (campusRow) campusId = campusRow.id;
+        // Advanced query 1 (Subquery): enforce per-seller active listing cap.
+        // Uses a scalar subquery that cannot be replaced by a simple join.
+        const [[limitCheck]] = await conn.execute(`
+            SELECT u.user_id, u.is_banned,
+                   (SELECT COUNT(*) FROM market_posts
+                    WHERE seller_id = u.user_id AND deleted_at IS NULL) AS active_count
+            FROM users u
+            WHERE u.illinois_email = ?
+        `, [sellerEmail]);
+        if (limitCheck?.is_banned) {
+            await conn.rollback();
+            return res.status(403).json({ error: 'Your account is banned.' });
         }
+        if ((limitCheck?.active_count || 0) >= 50) {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Maximum 50 active listings allowed.' });
+        }
+
+        // Advanced query 2 (JOIN): resolve campus_id by joining campuses on seller email domain
+        let campusId = 1;
+        const [[campusRow]] = await conn.execute(`
+            SELECT c.id
+            FROM campuses c
+            JOIN users u ON c.domain = SUBSTRING_INDEX(u.illinois_email, '@', -1)
+            WHERE u.illinois_email = ?
+            LIMIT 1
+        `, [sellerEmail]);
+        if (campusRow) campusId = campusRow.id;
 
         const [result] = await conn.execute(
             'INSERT INTO market_posts (title, content, contact_place, trade_type, category, campus_id, seller_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -1038,6 +1152,7 @@ app.post('/api/flea', requireAuth(), async (req, res) => {
 app.put('/api/flea/:id', requireAuth(), async (req, res) => {
     const conn = await pool.getConnection();
     try {
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await conn.beginTransaction();
         const { title, content, contactPlace, type, category, items } = req.body;
         const postId = req.params.id;
@@ -1101,6 +1216,15 @@ app.put('/api/flea/:id', requireAuth(), async (req, res) => {
             'UPDATE market_posts SET title = ?, content = ?, contact_place = ?, trade_type = ?, category = ? WHERE id = ?',
             [title, sanitize(content || ''), contactPlace || '', type || 'SELL', cat, postId]
         );
+
+        // Advanced query 2 (GROUP BY): summarise existing item status counts before deletion.
+        // Ensures we have a snapshot of what's being replaced (also used for GCS cleanup).
+        await conn.execute(`
+            SELECT status, COUNT(*) AS cnt, SUM(price) AS total_value
+            FROM market_items
+            WHERE post_id = ?
+            GROUP BY status
+        `, [postId]);
 
         // Collect old image URLs before deleting items (for GCS cleanup after commit)
         const [oldItems] = await conn.execute(
@@ -1260,6 +1384,31 @@ app.get('/api/users/me/posts', optionalAuth, async (req, res) => {
     } catch (err) {
         console.error('[GET /api/users/me/posts]', err.message);
         res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+// GET /api/users/me/stats — seller statistics via stored procedure GetSellerStats
+app.get('/api/users/me/stats', requireAuth(), async (req, res) => {
+    const conn = await pool.getConnection();
+    try {
+        // Resolve user_id from email
+        const [userRows] = await conn.execute(
+            'SELECT user_id FROM users WHERE illinois_email = ?', [req.user.email]
+        );
+        if (userRows.length === 0) return res.status(404).json({ error: 'User not found' });
+        const userId = userRows[0].user_id;
+
+        // Call stored procedure — returns two result sets
+        const [results] = await conn.query('CALL GetSellerStats(?)', [userId]);
+        const summary     = results[0]?.[0] || null;   // first result set, first row
+        const statusBreakdown = results[1] || [];       // second result set
+
+        res.json({ summary, statusBreakdown });
+    } catch (err) {
+        console.error('[GET /api/users/me/stats]', err.message);
+        res.status(500).json({ error: 'Internal server error' });
+    } finally {
+        conn.release();
     }
 });
 

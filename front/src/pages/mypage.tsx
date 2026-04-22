@@ -8,7 +8,7 @@ import { useAuth } from "@/context/auth-context"
 import client from "@/lib/api/client"
 import {
     ChevronLeft, ChevronRight, ShoppingBag, MessageCircle,
-    Eye, Image as ImageIcon, Shield,
+    Eye, Image as ImageIcon, Shield, BarChart2,
 } from "lucide-react"
 import { CATEGORY_LABELS } from "@/types/market"
 import type { MarketCategory } from "@/types/market"
@@ -49,7 +49,27 @@ const STATUS_COLOR: Record<string, string> = {
     SOLD:      'text-gray-400',
 }
 
-type Tab = 'posts' | 'chat'
+interface SellerStats {
+    summary: {
+        first_name: string
+        last_name: string
+        illinois_email: string
+        total_posts: number
+        total_items: number
+        avg_price: number
+        total_value: number
+        sold_count: number
+        revenue: number
+    } | null
+    statusBreakdown: Array<{
+        status: string
+        item_count: number
+        total_price: number
+        avg_price: number
+    }>
+}
+
+type Tab = 'posts' | 'chat' | 'stats'
 
 export function MyPage() {
     const navigate = useNavigate()
@@ -68,6 +88,10 @@ export function MyPage() {
     const [chatRooms, setChatRooms]       = useState<ChatRoom[]>([])
     const [chatLoading, setChatLoading]   = useState(false)
 
+    // Stats state
+    const [stats, setStats]             = useState<SellerStats | null>(null)
+    const [statsLoading, setStatsLoading] = useState(false)
+
     // ── Fetch posts ───────────────────────────────────────────────────────────
     const fetchPosts = useCallback(async (page = 0) => {
         setPostsLoading(true)
@@ -81,6 +105,19 @@ export function MyPage() {
             toast.error("Failed to load your listings.")
         } finally {
             setPostsLoading(false)
+        }
+    }, [])
+
+    // ── Fetch seller stats (calls GetSellerStats stored procedure) ────────────
+    const fetchStats = useCallback(async () => {
+        setStatsLoading(true)
+        try {
+            const res = await client.get('/users/me/stats')
+            setStats(res.data)
+        } catch {
+            toast.error("Failed to load stats.")
+        } finally {
+            setStatsLoading(false)
         }
     }, [])
 
@@ -106,6 +143,10 @@ export function MyPage() {
     useEffect(() => {
         if (tab === 'chat' && isAuthenticated) fetchChatRooms()
     }, [tab, isAuthenticated, fetchChatRooms])
+
+    useEffect(() => {
+        if (tab === 'stats' && isAuthenticated) fetchStats()
+    }, [tab, isAuthenticated, fetchStats])
 
     // ── Actions ───────────────────────────────────────────────────────────────
     const handleDelete = async (e: React.MouseEvent, postId: number) => {
@@ -152,6 +193,7 @@ export function MyPage() {
                         {([
                             { key: 'posts', label: 'My Listings',  icon: ShoppingBag },
                             { key: 'chat',  label: 'Messages',      icon: MessageCircle },
+                            { key: 'stats', label: 'My Stats',      icon: BarChart2 },
                         ] as const).map(t => (
                             <button
                                 key={t.key}
@@ -348,6 +390,77 @@ export function MyPage() {
                                         </div>
                                     ))}
                                 </div>
+                            )}
+                        </div>
+                    )}
+                    {/* STATS TAB */}
+                    {tab === 'stats' && (
+                        <div className="space-y-6">
+                            <h1 className="text-2xl font-bold">My Stats</h1>
+
+                            {statsLoading ? (
+                                <div className="py-20 text-center text-muted-foreground">Loading stats...</div>
+                            ) : !stats?.summary ? (
+                                <div className="py-20 text-center text-muted-foreground">No data available.</div>
+                            ) : (
+                                <>
+                                    {/* Summary cards */}
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                                        {[
+                                            { label: 'Total Listings', value: stats.summary.total_posts },
+                                            { label: 'Total Items',    value: stats.summary.total_items },
+                                            { label: 'Items Sold',     value: stats.summary.sold_count },
+                                            { label: 'Avg Price',      value: `$${Number(stats.summary.avg_price).toFixed(2)}` },
+                                        ].map(card => (
+                                            <div key={card.label} className="bg-white border rounded-xl p-5 text-center">
+                                                <p className="text-2xl font-bold text-primary">{card.value}</p>
+                                                <p className="text-xs text-muted-foreground mt-1">{card.label}</p>
+                                            </div>
+                                        ))}
+                                    </div>
+
+                                    {/* Revenue card */}
+                                    <div className="bg-white border rounded-xl p-5 flex items-center justify-between">
+                                        <div>
+                                            <p className="text-sm text-muted-foreground">Total Revenue (Sold items)</p>
+                                            <p className="text-3xl font-bold text-green-600 mt-1">
+                                                ${Number(stats.summary.revenue).toFixed(2)}
+                                            </p>
+                                        </div>
+                                        <div className="text-right">
+                                            <p className="text-sm text-muted-foreground">Total Listed Value</p>
+                                            <p className="text-xl font-semibold mt-1">
+                                                ${Number(stats.summary.total_value).toFixed(2)}
+                                            </p>
+                                        </div>
+                                    </div>
+
+                                    {/* Status breakdown */}
+                                    {stats.statusBreakdown.length > 0 && (
+                                        <div className="bg-white border rounded-xl p-5">
+                                            <h3 className="font-semibold mb-4">Item Status Breakdown</h3>
+                                            <div className="space-y-3">
+                                                {stats.statusBreakdown.map(row => {
+                                                    const total = stats.statusBreakdown.reduce((s, r) => s + r.item_count, 0)
+                                                    const pct = total > 0 ? Math.round((row.item_count / total) * 100) : 0
+                                                    const color = row.status === 'SOLD' ? 'bg-gray-400'
+                                                        : row.status === 'RESERVED' ? 'bg-yellow-400' : 'bg-green-500'
+                                                    return (
+                                                        <div key={row.status}>
+                                                            <div className="flex justify-between text-sm mb-1">
+                                                                <span className="font-medium capitalize">{row.status.toLowerCase()}</span>
+                                                                <span className="text-muted-foreground">{row.item_count} items · ${Number(row.avg_price).toFixed(2)} avg</span>
+                                                            </div>
+                                                            <div className="h-2 bg-muted rounded-full overflow-hidden">
+                                                                <div className={`h-full ${color} rounded-full`} style={{ width: `${pct}%` }} />
+                                                            </div>
+                                                        </div>
+                                                    )
+                                                })}
+                                            </div>
+                                        </div>
+                                    )}
+                                </>
                             )}
                         </div>
                     )}
