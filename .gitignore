@@ -12,12 +12,28 @@ front/*.local
 front/.env
 front/.env.*
 
+# Backend (back/ksa/)
+back/ksa/.gradle/
+back/ksa/build/
+back/ksa/bin/
+back/ksa/out/
+back/ksa/*.iml
+back/ksa/*.ipr
+back/ksa/*.iws
+# back/ksa/src/main/resources/application-*.yaml
+# back/ksa/src/main/resources/application-*.yml
+!back/ksa/src/main/resources/application.yaml
+!back/ksa/src/main/resources/application.yml
 
 # Express Backend
 express-backend/.env
 express-backend/.env.*
 express-backend/node_modules/
 express-backend/uploads/
+
+# GCP service account keys (never commit these)
+express-backend/flea-market-*.json
+express-backend/*-credentials.json
 
 # OS / IDE
 .DS_Store

@@ -12,6 +12,11 @@ require('dotenv').config();
 
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
+const { Storage } = require('@google-cloud/storage');
+
+// ─── GCS CONFIG ───────────────────────────────────────────────────────────────
+const gcsStorage = new Storage({ keyFilename: path.join(__dirname, process.env.GCS_KEY_FILE || 'flea-market-492000-695255edefc3.json') });
+const gcsBucket = gcsStorage.bucket(process.env.GCS_BUCKET || 'johnsql-market-images');
 
 // Rate limiter for OTP — max 5 requests per 15 minutes per IP
 const otpLimiter = rateLimit({
@@ -41,7 +46,11 @@ const chatLimiter = rateLimit({
 });
 
 // ─── JWT CONFIG ───────────────────────────────────────────────────────────────
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-prod';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+    console.error('FATAL: JWT_SECRET environment variable must be set');
+    process.exit(1);
+}
 const JWT_EXPIRES_IN = '30d';
 
 // ─── HTML SANITIZATION ───────────────────────────────────────────────────────
@@ -93,23 +102,38 @@ app.use(cors({
 app.use(express.json({ limit: '5mb' }));
 app.use('/api', apiLimiter);
 
-// Serve uploaded images statically (with security headers)
-const uploadsDir = path.join(__dirname, 'uploads');
-if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir);
-app.use('/uploads', (req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'none'; script-src 'none'");
-    next();
-}, express.static(uploadsDir));
+// multer — memoryStorage (파일을 메모리에 버퍼로 받아 GCS로 스트리밍)
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: imageFileFilter });
 
-const storage = multer.diskStorage({
-    destination: uploadsDir,
-    filename: (req, file, cb) => {
-        const unique = crypto.randomBytes(16).toString('hex');
-        cb(null, unique + path.extname(file.originalname).toLowerCase());
-    },
-});
-const upload = multer({ storage, limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: imageFileFilter });
+// GCS에 파일 업로드 후 공개 URL 반환
+async function uploadToGCS(file) {
+    const unique = crypto.randomBytes(16).toString('hex');
+    const ext = path.extname(file.originalname).toLowerCase();
+    const destName = `uploads/${unique}${ext}`;
+    const blob = gcsBucket.file(destName);
+    await blob.save(file.buffer, { contentType: file.mimetype, resumable: false });
+    return `https://storage.googleapis.com/${gcsBucket.name}/${destName}`;
+}
+
+// GCS 객체 삭제 (URL로부터 파일명 추출)
+async function deleteFromGCS(url) {
+    try {
+        if (!url || !url.includes('storage.googleapis.com')) return;
+        const marker = `storage.googleapis.com/${gcsBucket.name}/`;
+        const idx = url.indexOf(marker);
+        if (idx === -1) return;
+        const fileName = url.slice(idx + marker.length);
+        await gcsBucket.file(fileName).delete({ ignoreNotFound: true });
+    } catch (err) {
+        console.error('GCS delete error:', err.message);
+    }
+}
+
+// 여러 URL을 순차 삭제
+async function deleteImagesFromGCS(imageUrlArrays) {
+    const urls = imageUrlArrays.flat().filter(Boolean);
+    await Promise.allSettled(urls.map(url => deleteFromGCS(url)));
+}
 
 const pool = mysql.createPool({
     host: process.env.DB_HOST || 'localhost',
@@ -232,7 +256,17 @@ async function runMigrations() {
         await addIndexIfMissing(conn, 'chat_messages','idx_msgs_room_read',   '`room_id`, `is_read`');
         await addIndexIfMissing(conn, 'post_reports', 'idx_reports_post_id',  '`post_id`');
 
-        global._campusIdColumnReady = true;
+        // FULLTEXT index for search
+        const [ftRows] = await conn.execute(
+            `SELECT COUNT(*) as cnt FROM INFORMATION_SCHEMA.STATISTICS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'market_posts' AND INDEX_NAME = 'ft_posts_search'`
+        );
+        if (ftRows[0].cnt === 0) {
+            await conn.execute('ALTER TABLE `market_posts` ADD FULLTEXT `ft_posts_search` (`title`, `content`)');
+            console.log('  + Added FULLTEXT index market_posts.ft_posts_search');
+        }
+
+        _campusIdColumnReady = true;
         console.log('Migrations complete');
     } catch (err) {
         console.error('Migration error:', err.message);
@@ -298,6 +332,9 @@ function mapPost(post, allItems) {
         items,
     };
 }
+
+// module-level flag (replaces global._campusIdColumnReady)
+let _campusIdColumnReady = false;
 
 const SORT_MAP = {
     newest:     'mp.created_at DESC',
@@ -370,15 +407,26 @@ function handleMulterError(err, req, res, next) {
     next();
 }
 
-app.post('/api/images', upload.single('file'), handleMulterError, (req, res) => {
+app.post('/api/images', requireAuth(), upload.single('file'), handleMulterError, async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-    res.json({ imageUrl: `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}` });
+    try {
+        const imageUrl = await uploadToGCS(req.file);
+        res.json({ imageUrl });
+    } catch (e) {
+        console.error('GCS upload error:', e);
+        res.status(500).json({ error: 'Image upload failed.' });
+    }
 });
 
-app.post('/api/images/multiple', upload.array('files', 10), handleMulterError, (req, res) => {
+app.post('/api/images/multiple', requireAuth(), upload.array('files', 10), handleMulterError, async (req, res) => {
     if (!req.files || req.files.length === 0) return res.status(400).json({ error: 'No files uploaded' });
-    const imageUrls = req.files.map(f => `${req.protocol}://${req.get('host')}/uploads/${f.filename}`);
-    res.json({ imageUrls });
+    try {
+        const imageUrls = await Promise.all(req.files.map(f => uploadToGCS(f)));
+        res.json({ imageUrls });
+    } catch (e) {
+        console.error('GCS upload error:', e);
+        res.status(500).json({ error: 'Image upload failed.' });
+    }
 });
 
 // ─── CAMPUSES ────────────────────────────────────────────────────────────────
@@ -654,7 +702,7 @@ app.patch('/api/admin/users/:id/role', requireAuth(), requireAdmin(), async (req
     }
 });
 
-// DELETE /api/admin/posts/:id — admin force-delete any post
+// DELETE /api/admin/posts/:id — admin soft-delete any post + GCS cleanup
 app.delete('/api/admin/posts/:id', requireAuth(), requireAdmin(), async (req, res) => {
     const conn = await pool.getConnection();
     try {
@@ -663,11 +711,26 @@ app.delete('/api/admin/posts/:id', requireAuth(), requireAdmin(), async (req, re
             'SELECT user_id FROM users WHERE illinois_email = ?', [adminEmail]
         );
 
-        await conn.execute('DELETE FROM market_posts WHERE id = ?', [req.params.id]);
+        // Gather image URLs before soft-deleting (for GCS cleanup)
+        const [items] = await conn.execute(
+            'SELECT image_urls FROM market_items WHERE post_id = ?', [req.params.id]
+        );
+        const imageUrls = items.map(i => {
+            try { return i.image_urls ? JSON.parse(i.image_urls) : []; } catch { return []; }
+        });
+
+        const [result] = await conn.execute(
+            'UPDATE market_posts SET deleted_at = NOW() WHERE id = ? AND deleted_at IS NULL', [req.params.id]
+        );
+        if (result.affectedRows === 0) return res.status(404).json({ error: 'Post not found' });
+
         await conn.execute(
             'INSERT INTO admin_logs (admin_id, action, target_post_id, note) VALUES (?, ?, ?, ?)',
-            [admin?.user_id || null, 'DELETE_POST', req.params.id, 'Admin force-deleted post']
+            [admin?.user_id || null, 'DELETE_POST', req.params.id, 'Admin soft-deleted post']
         );
+
+        // Clean up GCS objects in the background
+        deleteImagesFromGCS(imageUrls).catch(() => {});
 
         res.json({ message: 'Post deleted' });
     } catch (err) {
@@ -789,7 +852,7 @@ app.get('/api/flea', async (req, res) => {
             params.push(`%${search}%`, `%${search}%`);
         }
         // campus filter: only apply if campus_id column exists (safe for fresh DBs)
-        if (slug && global._campusIdColumnReady) {
+        if (slug && _campusIdColumnReady) {
             conditions.push('EXISTS (SELECT 1 FROM campuses c WHERE c.id = mp.campus_id AND c.slug = ?)');
             params.push(slug);
         }
@@ -1038,6 +1101,18 @@ app.put('/api/flea/:id', requireAuth(), async (req, res) => {
             'UPDATE market_posts SET title = ?, content = ?, contact_place = ?, trade_type = ?, category = ? WHERE id = ?',
             [title, sanitize(content || ''), contactPlace || '', type || 'SELL', cat, postId]
         );
+
+        // Collect old image URLs before deleting items (for GCS cleanup after commit)
+        const [oldItems] = await conn.execute(
+            'SELECT image_urls FROM market_items WHERE post_id = ?', [postId]
+        );
+        const oldImageUrls = oldItems.map(i => {
+            try { return i.image_urls ? JSON.parse(i.image_urls) : []; } catch { return []; }
+        });
+        // Keep URLs that are still referenced by incoming items
+        const keptUrls = new Set(items.flatMap(i => i.imageUrls || []));
+        const urlsToDelete = oldImageUrls.flat().filter(u => !keptUrls.has(u));
+
         await conn.execute('DELETE FROM market_items WHERE post_id = ?', [postId]);
 
         if (Array.isArray(items) && items.length > 0) {
@@ -1051,6 +1126,12 @@ app.put('/api/flea/:id', requireAuth(), async (req, res) => {
             }
         }
         await conn.commit();
+
+        // GCS cleanup: delete replaced images in the background
+        if (urlsToDelete.length > 0) {
+            deleteImagesFromGCS([urlsToDelete]).catch(() => {});
+        }
+
         res.json({ message: 'Updated successfully' });
     } catch (err) {
         await conn.rollback();
@@ -1093,10 +1174,22 @@ app.delete('/api/flea/:id', requireAuth(), async (req, res) => {
             }
         }
 
+        // Collect image URLs for GCS cleanup
+        const [deletedItems] = await conn.execute(
+            'SELECT image_urls FROM market_items WHERE post_id = ?', [postId]
+        );
+        const imageUrls = deletedItems.map(i => {
+            try { return i.image_urls ? JSON.parse(i.image_urls) : []; } catch { return []; }
+        });
+
         const [result] = await conn.execute(
             'UPDATE market_posts SET deleted_at = NOW() WHERE id = ? AND deleted_at IS NULL', [postId]
         );
         if (result.affectedRows === 0) return res.status(404).json({ error: 'Not found' });
+
+        // GCS cleanup in the background
+        deleteImagesFromGCS(imageUrls).catch(() => {});
+
         res.json({ message: 'Deleted successfully' });
     } catch (err) {
         console.error('[DELETE /api/flea/:id]', err.message);
@@ -1508,11 +1601,27 @@ app.put('/api/popups/:id', requireAuth(), requireAdmin(), async (req, res) => {
 
 app.delete('/api/popups/:id', requireAuth(), requireAdmin(), async (req, res) => {
     try {
+        // GCS cleanup for popup image
+        const [[popup]] = await pool.execute('SELECT image_url FROM popups WHERE id = ?', [req.params.id]);
+        if (popup?.image_url) deleteFromGCS(popup.image_url).catch(() => {});
+
         await pool.execute('DELETE FROM popups WHERE id = ?', [req.params.id]);
         res.json({ message: 'Deleted' });
     } catch (err) {
         console.error('[DELETE /api/popups/:id]', err.message);
         res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+// POST /api/popups/upload-image — admin popup 이미지 GCS 업로드
+app.post('/api/popups/upload-image', requireAuth(), requireAdmin(), upload.single('file'), handleMulterError, async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    try {
+        const imageUrl = await uploadToGCS(req.file);
+        res.json({ imageUrl });
+    } catch (e) {
+        console.error('GCS upload error (popup):', e);
+        res.status(500).json({ error: 'Image upload failed.' });
     }
 });
 
@@ -1577,16 +1686,16 @@ async function startServer() {
                 }
 
                 if (msg.type === 'subscribe' && msg.roomId) {
+                    // 인증되지 않은 클라이언트는 구독 불가
+                    if (!ws._userId) return;
                     const roomId = parseInt(msg.roomId);
-                    if (ws._userId) {
-                        try {
-                            const [rooms] = await pool.execute(
-                                'SELECT id FROM chat_rooms WHERE id = ? AND (buyer_id = ? OR seller_id = ?)',
-                                [roomId, ws._userId, ws._userId]
-                            );
-                            if (rooms.length === 0) return;
-                        } catch { return; }
-                    }
+                    try {
+                        const [rooms] = await pool.execute(
+                            'SELECT id FROM chat_rooms WHERE id = ? AND (buyer_id = ? OR seller_id = ?)',
+                            [roomId, ws._userId, ws._userId]
+                        );
+                        if (rooms.length === 0) return;
+                    } catch { return; }
                     if (!wsRooms.has(roomId)) wsRooms.set(roomId, new Set());
                     wsRooms.get(roomId).add(ws);
                     ws._subscribedRooms.add(roomId);

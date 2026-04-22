@@ -4,7 +4,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { useState, useEffect } from "react"
+import { useState, useEffect, useMemo } from "react"
 import { useNavigate, useParams } from "react-router-dom"
 import { toast } from "sonner"
 import { X, Plus, Image as ImageIcon } from "lucide-react"
@@ -13,6 +13,13 @@ import { useCreateMarketPost, useUploadImages } from "@/lib/api/market"
 import { resizeImage } from "@/lib/utils/image-processing"
 import type { MarketCategory, ItemCondition } from "@/types/market"
 import { CATEGORY_LABELS, CONDITION_LABELS } from "@/types/market"
+
+// Object URL 메모리 누수 방지: 컴포넌트 언마운트 시 revokeObjectURL 호출
+function ImagePreview({ file }: { file: File }) {
+    const url = useMemo(() => URL.createObjectURL(file), [file])
+    useEffect(() => () => URL.revokeObjectURL(url), [url])
+    return <img src={url} alt="preview" className="w-full h-full object-cover" />
+}
 
 interface FleaItemState {
     name: string
@@ -293,11 +300,7 @@ export function FleaNewPage() {
                                 <div className="flex gap-3 flex-wrap">
                                     {item.pendingImages.map((file, imgIdx) => (
                                         <div key={imgIdx} className="relative w-20 h-20 border rounded-lg overflow-hidden shrink-0">
-                                            <img
-                                                src={URL.createObjectURL(file)}
-                                                alt="preview"
-                                                className="w-full h-full object-cover"
-                                            />
+                                            <ImagePreview file={file} />
                                             <button
                                                 type="button"
                                                 onClick={() => removePendingImage(index, imgIdx)}
